@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useLocation } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   ArrowLeft, Copy, Check, Cookie, Upload, AlertTriangle,
-  CheckCircle2, Save
+  CheckCircle2, Save, Trash2, Clock, History, Shield, ChevronDown, ChevronUp
 } from "lucide-react";
 import { useParseCookies } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
@@ -11,15 +11,79 @@ import { Textarea } from "@/components/ui/textarea";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge";
 
+interface HistoryEntry {
+  id: string;
+  addedAt: string;
+  psidMasked: string;
+  hasPsidts: boolean;
+}
+
+function formatDate(iso: string) {
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString("ar-SA", {
+      year: "numeric", month: "short", day: "numeric",
+      hour: "2-digit", minute: "2-digit",
+    });
+  } catch {
+    return iso;
+  }
+}
+
 export default function CookiesPage() {
   const [cookieText, setCookieText] = useState("");
   const [copied, setCopied] = useState<string | null>(null);
   const [, setLocation] = useLocation();
   const parseCookies = useParseCookies();
 
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [showHistory, setShowHistory] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Load history on mount
+  useEffect(() => {
+    fetch("/api/cookies/history")
+      .then((r) => r.json())
+      .then((data) => {
+        setHistory(Array.isArray(data) ? data : []);
+        if (Array.isArray(data) && data.length > 0) setShowHistory(true);
+      })
+      .catch(() => {})
+      .finally(() => setHistoryLoading(false));
+  }, []);
+
   const handleParse = () => {
     if (!cookieText.trim()) return;
-    parseCookies.mutate({ data: { cookieFile: cookieText } });
+    parseCookies.mutate(
+      { data: { cookieFile: cookieText } },
+      {
+        onSuccess: (data) => {
+          if (data.saved) {
+            // Refresh history
+            fetch("/api/cookies/history")
+              .then((r) => r.json())
+              .then((d) => setHistory(Array.isArray(d) ? d : []))
+              .catch(() => {});
+            setShowHistory(true);
+          }
+        },
+      }
+    );
+  };
+
+  const handleDeleteEntry = async (id: string) => {
+    setDeletingId(id);
+    try {
+      const r = await fetch(`/api/cookies/history/${id}`, { method: "DELETE" });
+      if (r.ok) setHistory((prev) => prev.filter((e) => e.id !== id));
+    } catch {}
+    setDeletingId(null);
+  };
+
+  const handleClearHistory = async () => {
+    await fetch("/api/cookies/history", { method: "DELETE" });
+    setHistory([]);
   };
 
   const handleCopy = (text: string, label: string) => {
@@ -57,7 +121,8 @@ export default function CookiesPage() {
 
         <ScrollArea className="flex-1 px-4 py-6">
           <div className="space-y-6">
-            {/* Input Section */}
+
+            {/* ── Input Section ─────────────────────────────────────────── */}
             <motion.div
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
@@ -65,11 +130,9 @@ export default function CookiesPage() {
             >
               <div className="flex items-center justify-between">
                 <label className="text-sm font-medium text-foreground">
-                  Paste your Netscape cookie file
+                  الصق ملف كوكيز Netscape
                 </label>
-                <span className="text-xs text-muted-foreground">
-                  From gemini.google.com
-                </span>
+                <span className="text-xs text-muted-foreground">من gemini.google.com</span>
               </div>
               <Textarea
                 value={cookieText}
@@ -97,15 +160,13 @@ export default function CookiesPage() {
                   </Button>
                 )}
               </div>
-
-              {/* Save hint */}
               <p className="text-xs text-muted-foreground flex items-center gap-1">
                 <Save className="w-3 h-3" />
                 سيتم حفظ الكوكيز تلقائيًا وتطبيقها فور التحليل
               </p>
             </motion.div>
 
-            {/* Error */}
+            {/* ── Error ─────────────────────────────────────────────────── */}
             {error && (
               <motion.div
                 initial={{ opacity: 0 }}
@@ -122,7 +183,7 @@ export default function CookiesPage() {
               </motion.div>
             )}
 
-            {/* Results */}
+            {/* ── Results ───────────────────────────────────────────────── */}
             <AnimatePresence>
               {result && (
                 <motion.div
@@ -151,9 +212,7 @@ export default function CookiesPage() {
 
                   {/* Important Cookies */}
                   <div className="p-4 rounded-xl border border-primary/20 bg-primary/5 space-y-3">
-                    <div className="text-sm font-medium text-primary mb-2">
-                      الكوكيز الأساسية
-                    </div>
+                    <div className="text-sm font-medium text-primary mb-2">الكوكيز الأساسية</div>
 
                     {/* PSID */}
                     <div className="space-y-1">
@@ -165,17 +224,9 @@ export default function CookiesPage() {
                         <code className="flex-1 p-2 rounded bg-black/40 text-xs font-mono text-primary truncate">
                           {result.psid}
                         </code>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="h-8 w-8 shrink-0"
-                          onClick={() => handleCopy(result.psid, "psid")}
-                        >
-                          {copied === "psid" ? (
-                            <Check className="w-4 h-4 text-green-500" />
-                          ) : (
-                            <Copy className="w-4 h-4" />
-                          )}
+                        <Button size="icon" variant="ghost" className="h-8 w-8 shrink-0"
+                          onClick={() => handleCopy(result.psid, "psid")}>
+                          {copied === "psid" ? <Check className="w-4 h-4 text-green-500" /> : <Copy className="w-4 h-4" />}
                         </Button>
                       </div>
                     </div>
@@ -191,17 +242,9 @@ export default function CookiesPage() {
                           <code className="flex-1 p-2 rounded bg-black/40 text-xs font-mono text-muted-foreground truncate">
                             {result.psidts}
                           </code>
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="h-8 w-8 shrink-0"
-                            onClick={() => result.psidts && handleCopy(result.psidts, "psidts")}
-                          >
-                            {copied === "psidts" ? (
-                              <Check className="w-4 h-4 text-green-500" />
-                            ) : (
-                              <Copy className="w-4 h-4" />
-                            )}
+                          <Button size="icon" variant="ghost" className="h-8 w-8 shrink-0"
+                            onClick={() => result.psidts && handleCopy(result.psidts, "psidts")}>
+                            {copied === "psidts" ? <Check className="w-4 h-4 text-green-500" /> : <Copy className="w-4 h-4" />}
                           </Button>
                         </div>
                       </div>
@@ -218,17 +261,9 @@ export default function CookiesPage() {
                           <code className="flex-1 p-2 rounded bg-black/40 text-xs font-mono text-muted-foreground truncate">
                             {result.psidcc}
                           </code>
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="h-8 w-8 shrink-0"
-                            onClick={() => result.psidcc && handleCopy(result.psidcc, "psidcc")}
-                          >
-                            {copied === "psidcc" ? (
-                              <Check className="w-4 h-4 text-green-500" />
-                            ) : (
-                              <Copy className="w-4 h-4" />
-                            )}
+                          <Button size="icon" variant="ghost" className="h-8 w-8 shrink-0"
+                            onClick={() => result.psidcc && handleCopy(result.psidcc, "psidcc")}>
+                            {copied === "psidcc" ? <Check className="w-4 h-4 text-green-500" /> : <Copy className="w-4 h-4" />}
                           </Button>
                         </div>
                       </div>
@@ -269,6 +304,123 @@ export default function CookiesPage() {
                 </motion.div>
               )}
             </AnimatePresence>
+
+            {/* ── Cookie History ────────────────────────────────────────── */}
+            <div className="rounded-xl border border-border overflow-hidden">
+              {/* Header toggle */}
+              <button
+                onClick={() => setShowHistory((v) => !v)}
+                className="w-full flex items-center justify-between px-4 py-3 text-sm text-foreground hover:bg-muted/40 transition-colors"
+              >
+                <div className="flex items-center gap-2">
+                  <History className="w-4 h-4 text-muted-foreground" />
+                  <span className="font-medium">سجل الكوكيز المضافة</span>
+                  {history.length > 0 && (
+                    <Badge variant="secondary" className="text-[10px] h-5">
+                      {history.length}
+                    </Badge>
+                  )}
+                </div>
+                {showHistory ? (
+                  <ChevronUp className="w-4 h-4 text-muted-foreground" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-muted-foreground" />
+                )}
+              </button>
+
+              <AnimatePresence>
+                {showHistory && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: "auto", opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.2 }}
+                    className="border-t border-border overflow-hidden"
+                  >
+                    {historyLoading ? (
+                      <div className="px-4 py-6 text-center text-xs text-muted-foreground">
+                        جار التحميل...
+                      </div>
+                    ) : history.length === 0 ? (
+                      <div className="px-4 py-6 text-center">
+                        <Clock className="w-6 h-6 text-muted-foreground/40 mx-auto mb-2" />
+                        <p className="text-xs text-muted-foreground">لا يوجد سجل بعد</p>
+                      </div>
+                    ) : (
+                      <div>
+                        {/* Clear all button */}
+                        <div className="flex justify-end px-4 pt-3 pb-1">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={handleClearHistory}
+                            className="text-destructive hover:text-destructive hover:bg-destructive/10 text-xs h-7 gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            مسح الكل
+                          </Button>
+                        </div>
+
+                        <ScrollArea className="max-h-[320px]">
+                          <div className="px-2 pb-3 space-y-1.5">
+                            {history.map((entry, idx) => (
+                              <motion.div
+                                key={entry.id}
+                                initial={{ opacity: 0, x: -6 }}
+                                animate={{ opacity: 1, x: 0 }}
+                                exit={{ opacity: 0, x: 6 }}
+                                transition={{ delay: idx * 0.04 }}
+                                className="flex items-center gap-3 px-3 py-2.5 rounded-lg border border-border bg-card hover:bg-muted/20 transition-colors"
+                              >
+                                {/* Icon */}
+                                <div className="w-7 h-7 rounded-full bg-primary/10 border border-primary/20 flex items-center justify-center shrink-0">
+                                  <Shield className="w-3.5 h-3.5 text-primary" />
+                                </div>
+
+                                {/* Info */}
+                                <div className="flex-1 min-w-0">
+                                  <div className="flex items-center gap-2 mb-0.5">
+                                    <code className="text-xs font-mono text-foreground truncate">
+                                      {entry.psidMasked}
+                                    </code>
+                                    {entry.hasPsidts && (
+                                      <Badge variant="outline" className="text-[9px] h-4 px-1 shrink-0">
+                                        +PSIDTS
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <p className="text-[10px] text-muted-foreground flex items-center gap-1">
+                                    <Clock className="w-2.5 h-2.5" />
+                                    {formatDate(entry.addedAt)}
+                                    {idx === 0 && (
+                                      <Badge variant="default" className="text-[9px] h-4 px-1.5 ml-1">
+                                        الأحدث
+                                      </Badge>
+                                    )}
+                                  </p>
+                                </div>
+
+                                {/* Delete button */}
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-7 w-7 shrink-0 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                                  disabled={deletingId === entry.id}
+                                  onClick={() => handleDeleteEntry(entry.id)}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </Button>
+                              </motion.div>
+                            ))}
+                          </div>
+                        </ScrollArea>
+                      </div>
+                    )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+
           </div>
         </ScrollArea>
       </div>

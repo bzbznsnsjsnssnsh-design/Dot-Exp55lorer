@@ -67,6 +67,7 @@ MAX_ATEMPO = 1.8
 # YouTube cookies path
 YTCOOKIES_PATH = Path(os.path.expanduser("~")) / ".yt_cookies.txt"
 GEMINI_COOKIES_PATH = Path(os.path.expanduser("~")) / ".gemini_shared_cookies.json"
+COOKIE_HISTORY_PATH = Path(os.path.expanduser("~")) / ".gemini_cookie_history.json"
 
 # Cookie health state
 cookie_last_validated: Optional[str] = None   # ISO timestamp
@@ -186,6 +187,32 @@ class TranslationModeBody(BaseModel):
 # ══════════════════════════════════════════════════════════════════════════════
 # Cookie Helpers
 # ══════════════════════════════════════════════════════════════════════════════
+
+# ── Cookie History Helpers ──────────────────────────────────────────────────
+
+def load_cookie_history() -> list:
+    if not COOKIE_HISTORY_PATH.exists():
+        return []
+    try:
+        return json.loads(COOKIE_HISTORY_PATH.read_text())
+    except Exception:
+        return []
+
+def save_to_cookie_history(psid: str, psidts: Optional[str] = None) -> None:
+    history = load_cookie_history()
+    # Mask the PSID for display: first 10 chars + "..." + last 4 chars
+    masked = psid[:10] + "..." + psid[-4:] if len(psid) > 14 else psid
+    entry = {
+        "id": str(uuid.uuid4()),
+        "addedAt": datetime.now().isoformat(),
+        "psidMasked": masked,
+        "hasPsidts": bool(psidts and psidts.strip()),
+    }
+    history.insert(0, entry)  # newest first
+    # Keep last 20 entries
+    history = history[:20]
+    COOKIE_HISTORY_PATH.write_text(json.dumps(history))
+
 
 def parse_netscape_cookies(content: str) -> tuple:
     """Parse a Netscape cookie file and return (cookies, psid, psidts, psidcc)."""
@@ -985,6 +1012,13 @@ async def parse_cookies(body: CookieParseInput):
         saved = False
         print(f"[COOKIE] Failed to auto-save cookies: {e}")
 
+    # ── Save to history ──────────────────────────────────────────────────────
+    if saved:
+        try:
+            save_to_cookie_history(psid, psidts)
+        except Exception as e:
+            print(f"[COOKIE] Failed to save cookie history: {e}")
+
     return {
         "psid": psid,
         "psidts": psidts,
@@ -992,6 +1026,34 @@ async def parse_cookies(body: CookieParseInput):
         "allCookies": cookies,
         "saved": saved,
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Cookie History Endpoints
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.get("/api/cookies/history")
+async def get_cookie_history():
+    """Return the list of previously saved cookies (masked)."""
+    return load_cookie_history()
+
+
+@app.delete("/api/cookies/history/{entry_id}")
+async def delete_cookie_history_entry(entry_id: str):
+    """Remove a single entry from the cookie history by its id."""
+    history = load_cookie_history()
+    new_history = [e for e in history if e.get("id") != entry_id]
+    if len(new_history) == len(history):
+        raise HTTPException(status_code=404, detail="Entry not found")
+    COOKIE_HISTORY_PATH.write_text(json.dumps(new_history))
+    return {"success": True}
+
+
+@app.delete("/api/cookies/history")
+async def clear_cookie_history():
+    """Clear all cookie history entries."""
+    COOKIE_HISTORY_PATH.write_text(json.dumps([]))
+    return {"success": True}
 
 
 # ══════════════════════════════════════════════════════════════════════════════

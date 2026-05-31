@@ -407,6 +407,19 @@ export default function TranslatorPage() {
 
   useEffect(() => () => stopSyncLoop(), [stopSyncLoop]);
 
+  // ── Pause / resume video during initial processing ──────────────────────
+  useEffect(() => {
+    if (isRunning && isWaitingForProcess) {
+      // Pause while processing
+      ytRef.current?.pauseVideo();
+      if (videoRef.current) videoRef.current.pause();
+    } else if (isRunning && !isWaitingForProcess) {
+      // Resume once the first segment is ready
+      ytRef.current?.playVideo();
+      if (videoRef.current) videoRef.current.play().catch(() => {});
+    }
+  }, [isWaitingForProcess, isRunning]);
+
   const setTranslationMode = useCallback(async (mode: string) => {
     setTranslationModeState(mode);
     localStorage.setItem('translation-mode', mode);
@@ -679,6 +692,36 @@ export default function TranslatorPage() {
         {videoId && (
           <div className="w-full aspect-video rounded-xl overflow-hidden border border-slate-800 group" style={{ position: 'relative' }} id="yt-fullscreen-wrapper">
             <div id="yt-player-container" className="w-full h-full" style={{ position: 'absolute', inset: 0 }} />
+
+            {/* ── Processing overlay ──────────────────────────────────── */}
+            <AnimatePresence>
+              {isRunning && isWaitingForProcess && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.25 }}
+                  className="absolute inset-0 z-20 flex flex-col items-center justify-center rounded-xl"
+                  style={{ background: 'rgba(255,255,255,0.92)', backdropFilter: 'blur(6px)' }}
+                >
+                  <motion.div
+                    animate={{ rotate: 360 }}
+                    transition={{ repeat: Infinity, duration: 1.1, ease: 'linear' }}
+                    className="w-12 h-12 mb-4"
+                  >
+                    <Loader2 className="w-12 h-12 text-violet-600" />
+                  </motion.div>
+                  <p className="text-slate-800 font-bold text-xl mb-1" dir="rtl">جاري المعالجة</p>
+                  <p className="text-slate-500 text-sm text-center px-8 leading-relaxed" dir="rtl">
+                    {processingProgress || '⬇️ تنزيل الصوت وتجهيز الترجمة...'}
+                  </p>
+                  <p className="text-slate-400 text-xs mt-3" dir="rtl">
+                    سيبدأ الفيديو تلقائيًا عند اكتمال المعالجة
+                  </p>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
             {/* Fullscreen button overlay */}
             <button
               onClick={() => {
