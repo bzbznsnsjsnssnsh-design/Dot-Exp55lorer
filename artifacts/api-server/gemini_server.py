@@ -168,6 +168,7 @@ class ProcessVideoBody(BaseModel):
     voice: str = "ar-SA-HamedNeural"
     sourceLanguage: Optional[str] = None
     forceAudioExtraction: bool = False
+    customPrompt: Optional[str] = None
 
 
 class SaveCookiesBody(BaseModel):
@@ -359,7 +360,7 @@ def build_translation_prompt(numbered: str, lang_note: str, mode: str) -> tuple[
 # Gemini Translation Helper
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def translate_with_gemini(sentences: list, video_language: str = "auto") -> dict:
+async def translate_with_gemini(sentences: list, video_language: str = "auto", custom_prompt: Optional[str] = None) -> dict:
     """Translate a batch of sentences to Arabic using Gemini AI."""
     if not client_ready or not gemini_client:
         raise Exception("Gemini client not ready")
@@ -371,7 +372,12 @@ async def translate_with_gemini(sentences: list, video_language: str = "auto") -
         else "من اللغة الأصلية للفيديو"
     )
 
-    prompt, mode_label = build_translation_prompt(numbered, lang_note, translation_mode)
+    if custom_prompt and custom_prompt.strip():
+        # Build prompt from the user's custom template — append numbered sentences
+        prompt = custom_prompt.strip() + f"\n\n{numbered}\n\nأعد الترجمة بنفس التنسيق فقط:"
+        mode_label = "Custom"
+    else:
+        prompt, mode_label = build_translation_prompt(numbered, lang_note, translation_mode)
     print(f"\n[TRANSLATION MODE]\nCurrent Mode : {mode_label}\nStatus       : {'Enabled' if translation_mode != 'disabled' else 'Normal Translation'}\n")
 
     chat_obj = gemini_client.start_chat()
@@ -491,6 +497,7 @@ async def process_video_segment(
     start_time: float,
     voice: str,
     source_language: Optional[str] = None,
+    custom_prompt: Optional[str] = None,
 ) -> None:
     """Full pipeline: download → transcribe → translate → TTS. Runs in background."""
     tmpdir = None
@@ -581,7 +588,7 @@ async def process_video_segment(
             update_job(job_id, progress=f"🌍 ترجمة الجملة {batch_start + 1} - {batch_end} من {len(raw_sentences)}...")
 
             try:
-                translations = await translate_with_gemini(batch_indexed, detected_lang)
+                translations = await translate_with_gemini(batch_indexed, detected_lang, custom_prompt)
                 for i, text in translations.items():
                     all_translations[batch_start + i] = text
 
@@ -1241,6 +1248,7 @@ async def process_video(body: ProcessVideoBody, background_tasks: BackgroundTask
         body.startTime,
         body.voice,
         body.sourceLanguage,
+        body.customPrompt,
     )
     return {"jobId": job_id, "status": "pending", "message": "بدأت المعالجة"}
 
