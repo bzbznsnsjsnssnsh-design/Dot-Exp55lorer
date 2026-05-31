@@ -121,7 +121,8 @@ export const ParseCookiesResponse = zod.object({
   "value": zod.string(),
   "domain": zod.string(),
   "important": zod.boolean().optional().describe('Whether this cookie is important for Gemini API')
-}))
+})),
+  "saved": zod.boolean().optional().describe('Whether cookies were automatically saved persistently')
 })
 
 

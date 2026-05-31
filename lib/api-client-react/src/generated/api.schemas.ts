@@ -97,5 +97,7 @@ export interface CookieParseResponse {
      */
   psidcc?: string | null;
   allCookies: CookieEntry[];
+  /** Whether cookies were automatically saved persistently */
+  saved?: boolean;
 }
 

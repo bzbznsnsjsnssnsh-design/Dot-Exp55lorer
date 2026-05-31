@@ -314,6 +314,9 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/CookieEntry"
+        saved:
+          type: boolean
+          description: Whether cookies were automatically saved persistently
 
     CookieEntry:
       type: object

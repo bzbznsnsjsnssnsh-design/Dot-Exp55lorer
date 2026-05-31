@@ -960,10 +960,38 @@ async def validate_gemini_cookies():
 
 @app.post("/api/cookies/parse")
 async def parse_cookies(body: CookieParseInput):
+    global gemini_client, client_ready, client_error, cookie_last_validated, cookie_expiry_warned
+
     cookies, psid, psidts, psidcc = parse_netscape_cookies(body.cookieFile)
     if not psid:
         raise HTTPException(status_code=400, detail="Could not find __Secure-1PSID cookie in the provided file")
-    return {"psid": psid, "psidts": psidts, "psidcc": psidcc, "allCookies": cookies}
+
+    # ── Auto-save to persistent file & reinitialize client ──────────────────
+    save_data = {"psid": psid.strip(), "psidts": (psidts or "").strip()}
+    try:
+        GEMINI_COOKIES_PATH.write_text(json.dumps(save_data))
+        os.environ["GEMINI_PSID"] = save_data["psid"]
+        if save_data["psidts"]:
+            os.environ["GEMINI_PSIDTS"] = save_data["psidts"]
+        # Re-init client in background so response is immediate
+        client_ready = False
+        client_error = None
+        cookie_expiry_warned = False
+        cookie_last_validated = None
+        asyncio.create_task(init_gemini())
+        saved = True
+        print(f"[COOKIE] Auto-saved cookies from parse — PSID set, PSIDTS={'yes' if save_data['psidts'] else 'no'}")
+    except Exception as e:
+        saved = False
+        print(f"[COOKIE] Failed to auto-save cookies: {e}")
+
+    return {
+        "psid": psid,
+        "psidts": psidts,
+        "psidcc": psidcc,
+        "allCookies": cookies,
+        "saved": saved,
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
