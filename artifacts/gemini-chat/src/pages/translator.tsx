@@ -34,6 +34,7 @@ interface StoredSentence {
   requestedSpeed?: number;
   appliedSpeed?: number;
   videoAdjustment?: number;
+  suggestedVideoRate?: number;
   ttsDuration?: number;
 }
 
@@ -319,8 +320,20 @@ export default function TranslatorPage() {
             if (audioLoadedForSent.current !== sentIdx) {
               audioLoadedForSent.current = sentIdx;
               playSentenceAudio(sent.audioUrl);
+
+              // Apply video slowdown when TTS needed speed > MAX_ATEMPO (1.8)
+              const vRate = sent.suggestedVideoRate ?? 1.0;
+              if (ytRef.current) ytRef.current.setPlaybackRate(vRate);
+              if (videoRef.current) videoRef.current.playbackRate = vRate;
             }
           }
+        }
+
+        // Restore video rate to 1.0 when no sentence is active
+        if (sentIdx === -1 && currentSentIdxRef.current !== -1) {
+          currentSentIdxRef.current = -1;
+          if (ytRef.current) ytRef.current.setPlaybackRate(1.0);
+          if (videoRef.current) videoRef.current.playbackRate = 1.0;
         }
       }
     }, POLL_MS);
@@ -399,6 +412,9 @@ export default function TranslatorPage() {
     audioRef.current.pause();
     audioRef.current.src = '';
     unmuteVideo();
+    // Restore video rate to normal on stop
+    ytRef.current?.setPlaybackRate(1.0);
+    if (videoRef.current) videoRef.current.playbackRate = 1.0;
     activeSegRef.current = -1;
     playingSegRef.current = -1;
     currentSentIdxRef.current = -1;
@@ -820,9 +836,18 @@ export default function TranslatorPage() {
                           فيديو {Math.abs(s.videoAdjustment).toFixed(0)}%
                         </span>
                       )}
+                      {/* Video slowdown badge */}
+                      {s.sentenceStatus === 'completed' && s.suggestedVideoRate !== undefined && s.suggestedVideoRate < 0.99 && (
+                        <span className="text-[10px] text-blue-400 bg-blue-500/10 border border-blue-500/20 px-1.5 py-0.5 rounded-full flex items-center gap-0.5">
+                          🐢 فيديو {(s.suggestedVideoRate * 100).toFixed(0)}%
+                        </span>
+                      )}
                       {showSyncDetails && s.sentenceStatus === 'completed' && s.requestedSpeed !== undefined && (
                         <div className="w-full mt-1 text-[10px] text-slate-500 bg-slate-800/40 rounded px-2 py-1 border border-slate-700/30 space-y-0.5 font-mono" dir="ltr">
                           <div>Orig: 1.0x | Req: {s.requestedSpeed?.toFixed(2)}x | Applied: {s.appliedSpeed?.toFixed(2)}x | Adj: {(s.videoAdjustment ?? 0) < 0 ? s.videoAdjustment?.toFixed(1) + '%' : '0%'}</div>
+                          {s.suggestedVideoRate !== undefined && s.suggestedVideoRate < 0.99 && (
+                            <div className="text-blue-400">VideoRate: {s.suggestedVideoRate.toFixed(4)}x (video slowed to sync)</div>
+                          )}
                         </div>
                       )}
                     </div>

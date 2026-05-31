@@ -41,6 +41,12 @@ export default function CookiesPage() {
   const [showHistory, setShowHistory] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // Cookie validation state
+  const [validationStatus, setValidationStatus] = useState<{
+    valid: boolean; status: string; latencyMs?: number; error?: string;
+  } | null>(null);
+  const [isValidating, setIsValidating] = useState(false);
+
   // Load history on mount
   useEffect(() => {
     fetch("/api/cookies/history")
@@ -52,6 +58,20 @@ export default function CookiesPage() {
       .catch(() => {})
       .finally(() => setHistoryLoading(false));
   }, []);
+
+  const autoValidate = async () => {
+    setIsValidating(true);
+    setValidationStatus(null);
+    try {
+      const r = await fetch("/api/cookies/gemini/validate", { method: "POST" });
+      const d = await r.json();
+      setValidationStatus({ valid: d.valid, status: d.status, latencyMs: d.latencyMs, error: d.error });
+    } catch {
+      setValidationStatus({ valid: false, status: "error", error: "فشل الاتصال بالخادم" });
+    } finally {
+      setIsValidating(false);
+    }
+  };
 
   const handleParse = () => {
     if (!cookieText.trim()) return;
@@ -66,6 +86,8 @@ export default function CookiesPage() {
               .then((d) => setHistory(Array.isArray(d) ? d : []))
               .catch(() => {});
             setShowHistory(true);
+            // Auto-validate after successful save
+            autoValidate();
           }
         },
       }
@@ -207,6 +229,42 @@ export default function CookiesPage() {
                           الكوكيز محفوظة تلقائيًا وسيتم استخدامها في المحادثات والترجمة
                         </div>
                       </div>
+                    </motion.div>
+                  )}
+
+                  {/* Auto-validation result */}
+                  {(isValidating || validationStatus) && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      className={`p-3 rounded-lg border font-mono text-xs space-y-1 ${
+                        isValidating
+                          ? 'border-slate-600/40 bg-slate-800/40 text-slate-400'
+                          : validationStatus?.valid
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                            : 'border-red-500/30 bg-red-500/10 text-red-300'
+                      }`}
+                    >
+                      {isValidating ? (
+                        <div className="flex items-center gap-2">
+                          <Shield className="w-4 h-4 animate-pulse" />
+                          <span>جاري التحقق من الكوكيز...</span>
+                        </div>
+                      ) : validationStatus ? (
+                        <>
+                          <div>[COOKIE STATUS]</div>
+                          <div>Provider   : Gemini AI</div>
+                          <div>Status     : {validationStatus.valid ? 'Valid' : 'Invalid'}</div>
+                          <div>Connection : {validationStatus.valid ? 'Successful ✓' : 'Failed ✗'}</div>
+                          <div>Shared Mode: Enabled</div>
+                          {validationStatus.latencyMs !== undefined && (
+                            <div>Latency    : {validationStatus.latencyMs}ms</div>
+                          )}
+                          {validationStatus.error && (
+                            <div className="text-red-400">Error      : {validationStatus.error}</div>
+                          )}
+                        </>
+                      ) : null}
                     </motion.div>
                   )}
 
