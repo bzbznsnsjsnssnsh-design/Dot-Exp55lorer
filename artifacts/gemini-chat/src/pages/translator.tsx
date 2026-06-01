@@ -17,7 +17,6 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const SEGMENT_STEP = 59;
-const POLL_MS = 600;
 
 type SentenceStatus = 'pending' | 'translating' | 'tts' | 'completed' | 'failed';
 
@@ -165,14 +164,13 @@ export default function TranslatorPage() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const stopRequestedRef = useRef(false);
   const waitingRef = useRef(false);
-  const syncLoopRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const stepRef = useRef(SEGMENT_STEP);
   const activeSegRef = useRef(-1);
-  const playingSegRef = useRef(-1);
   const currentSentIdxRef = useRef(-1);
   const audioLoadedForSent = useRef(-1);
-  const videoSentIdxRef = useRef(-1);
-  const lastSeekCheckRef = useRef(-1);
+  // Used to abort any pending playAudioAndWait promise on stop
+  const audioAbortRef = useRef<(() => void) | null>(null);
+  const [sentenceListVersion, setSentenceListVersion] = useState(0);
 
   // YT Player
   const ytRef = useRef<YTPlayer | null>(null);
@@ -242,27 +240,6 @@ export default function TranslatorPage() {
     }).catch(() => {});
   }, []);
 
-  const syncJobs = useCallback(async (segs: number[]) => {
-    for (const seg of segs) {
-      const job = jobsRef.current.get(seg);
-      if (!job || job.status === 'processing') {
-        try {
-          const data = await fetchStatus(job?.jobId ?? '');
-          if (data.jobId) {
-            jobsRef.current.set(seg, {
-              jobId: data.jobId,
-              status: data.status,
-              progress: data.progress,
-              suggestedRate: data.suggestedRate,
-              audioDurationSec: data.audioDurationSec,
-              sentences: data.sentences,
-            });
-          }
-        } catch {}
-      }
-    }
-  }, []);
-
   const startSegJob = useCallback(async (seg: number) => {
     if (jobsRef.current.has(seg)) return;
     jobsRef.current.set(seg, { jobId: '', status: 'processing', progress: 'بدء...', suggestedRate: null, audioDurationSec: null, sentences: null });
@@ -275,166 +252,232 @@ export default function TranslatorPage() {
     }
   }, [url, selectedVoice, selectedLanguage, toast]);
 
-  const playSentenceAudio = useCallback((audioUrl: string) => {
-    audioRef.current.pause();
-    audioRef.current.src = audioUrl;
-    audioRef.current.play().catch(() => {});
+  // ─── Play audio URL and wait for NATURAL completion (never cuts early) ───
+  const playAudioAndWait = useCallback((audioUrl: string): Promise<void> => {
+    return new Promise<void>((resolve) => {
+      audioAbortRef.current = resolve;
+      const audio = audioRef.current;
+      audio.pause();
+      audio.src = audioUrl;
+      const finish = () => {
+        audio.removeEventListener('ended',  finish);
+        audio.removeEventListener('error',  finish);
+        if (audioAbortRef.current === resolve) audioAbortRef.current = null;
+        resolve();
+      };
+      audio.addEventListener('ended',  finish);
+      audio.addEventListener('error',  finish);
+      audio.play().catch(finish);
+    });
   }, []);
 
-  const startSyncLoop = useCallback(() => {
-    if (syncLoopRef.current) return;
-    syncLoopRef.current = setInterval(async () => {
-      if (stopRequestedRef.current) return;
-      const currentTime = getCurrentTime();
-      const seg = getSegStart(currentTime, stepRef.current);
-
-      if (seg !== activeSegRef.current) {
-        activeSegRef.current = seg;
-        setActiveSeg(seg);
-        videoSentIdxRef.current = -1;
-        audioLoadedForSent.current = -1;
-        playingSegRef.current = -1;
-      }
-
+  // ─── Poll job status until a segment is fully completed ──────────────────
+  const waitForSegment = useCallback(async (seg: number): Promise<SegJob | null> => {
+    while (!stopRequestedRef.current) {
       const job = jobsRef.current.get(seg);
-      if (!job || job.status === 'processing') {
-        if (job?.progress) setProcessingProgress(job.progress);
-        await syncJobs([seg]);
-        return;
-      }
+      if (!job) { await new Promise(r => setTimeout(r, 300)); continue; }
+      if (job.status === 'completed') return job;
+      if (job.status === 'failed')   return null;
 
-      setIsWaitingForProcess(false);
-      waitingRef.current = false;
+      if (job.progress) setProcessingProgress(job.progress);
 
-      if (job.status === 'completed' && job.sentences) {
-        const relTime = currentTime - seg;
-        const sentIdx = job.sentences.findIndex(s => relTime >= s.audioStart && relTime < s.audioEnd);
+      try {
+        const data = await fetchStatus(job.jobId);
+        if (data.jobId) {
+          jobsRef.current.set(seg, {
+            jobId: data.jobId, status: data.status, progress: data.progress,
+            suggestedRate: data.suggestedRate, audioDurationSec: data.audioDurationSec,
+            sentences: data.sentences,
+          });
+          setSentenceListVersion(v => v + 1);
+        }
+      } catch {}
 
-        if (sentIdx !== -1 && sentIdx !== currentSentIdxRef.current) {
-          currentSentIdxRef.current = sentIdx;
-          setCurrentSentenceIdx(sentIdx);
-          setCurrentSentence(job.sentences[sentIdx].arabicText);
+      await new Promise(r => setTimeout(r, 400));
+    }
+    return null;
+  }, []);
 
-          const sent = job.sentences[sentIdx];
-          if (sent.audioUrl && sent.sentenceStatus === 'completed') {
-            if (audioLoadedForSent.current !== sentIdx) {
-              audioLoadedForSent.current = sentIdx;
-              playSentenceAudio(sent.audioUrl);
+  // ─── Play every sentence of a segment in order, audio-driven ─────────────
+  //     Never skips a sentence early. Waits for audio to fully complete.
+  const playSegmentSequentially = useCallback(async (seg: number, job: SegJob): Promise<void> => {
+    setActiveSeg(seg);
+    activeSegRef.current = seg;
 
-              // Apply video slowdown when TTS needed speed > MAX_ATEMPO (1.8)
-              const vRate = sent.suggestedVideoRate ?? 1.0;
-              if (ytRef.current) ytRef.current.setPlaybackRate(vRate);
-              if (videoRef.current) videoRef.current.playbackRate = vRate;
-            }
+    const totalSents = job.sentences?.length ?? 0;
+
+    for (let i = 0; i < totalSents; i++) {
+      if (stopRequestedRef.current) break;
+
+      // ── Wait for this individual sentence to be ready ────────────────────
+      let readySent = jobsRef.current.get(seg)?.sentences?.[i] ?? job.sentences![i];
+      if (readySent.sentenceStatus !== 'completed' || !readySent.audioUrl) {
+        let waited = 0;
+        while (waited < 45_000 && !stopRequestedRef.current) {
+          await new Promise(r => setTimeout(r, 400));
+          waited += 400;
+          const j2 = jobsRef.current.get(seg);
+          const s2 = j2?.sentences?.[i];
+          if (s2?.sentenceStatus === 'completed' && s2.audioUrl) {
+            readySent = s2;
+            setSentenceListVersion(v => v + 1);
+            break;
+          }
+          if (s2?.sentenceStatus === 'failed') break;
+          if (j2?.jobId) {
+            try {
+              const data = await fetchStatus(j2.jobId);
+              if (data.jobId) {
+                jobsRef.current.set(seg, {
+                  jobId: data.jobId, status: data.status, progress: data.progress,
+                  suggestedRate: data.suggestedRate, audioDurationSec: data.audioDurationSec,
+                  sentences: data.sentences,
+                });
+                setSentenceListVersion(v => v + 1);
+                const s3 = jobsRef.current.get(seg)?.sentences?.[i];
+                if (s3?.sentenceStatus === 'completed' && s3.audioUrl) { readySent = s3; break; }
+              }
+            } catch {}
           }
         }
-
-        // Restore video rate to 1.0 when no sentence is active
-        if (sentIdx === -1 && currentSentIdxRef.current !== -1) {
-          currentSentIdxRef.current = -1;
-          if (ytRef.current) ytRef.current.setPlaybackRate(1.0);
-          if (videoRef.current) videoRef.current.playbackRate = 1.0;
-        }
       }
-    }, POLL_MS);
-  }, [getCurrentTime, syncJobs, playSentenceAudio]);
 
-  const stopSyncLoop = useCallback(() => {
-    if (syncLoopRef.current) {
-      clearInterval(syncLoopRef.current);
-      syncLoopRef.current = null;
+      // Genuinely failed after full wait — skip only this sentence
+      if (!readySent.audioUrl || readySent.sentenceStatus !== 'completed') continue;
+      if (stopRequestedRef.current) break;
+
+      // ── Update UI ────────────────────────────────────────────────────────
+      currentSentIdxRef.current = i;
+      setCurrentSentenceIdx(i);
+      setCurrentSentence(readySent.arabicText);
+
+      // ── Apply per-sentence video slowdown ─────────────────────────────────
+      const vRate = readySent.suggestedVideoRate ?? 1.0;
+      ytRef.current?.setPlaybackRate(vRate);
+      if (videoRef.current) videoRef.current.playbackRate = vRate;
+
+      // ── Play and block until audio finishes naturally ─────────────────────
+      await playAudioAndWait(readySent.audioUrl);
+      if (stopRequestedRef.current) break;
+
+      // ── Restore speed, short breath gap between sentences ────────────────
+      ytRef.current?.setPlaybackRate(1.0);
+      if (videoRef.current) videoRef.current.playbackRate = 1.0;
+      await new Promise(r => setTimeout(r, 150));
     }
-  }, []);
 
+    // Segment finished — reset display
+    ytRef.current?.setPlaybackRate(1.0);
+    if (videoRef.current) videoRef.current.playbackRate = 1.0;
+    currentSentIdxRef.current = -1;
+    setCurrentSentence(null);
+    setCurrentSentenceIdx(-1);
+  }, [playAudioAndWait]);
+
+  // ─── Main translation entry point ────────────────────────────────────────
+  //   Phase 1: pause video, wait for FIRST segment only (shows overlay once)
+  //   Phase 2: play segments in order; next segments fetched in background
   const startTranslation = useCallback(async () => {
     if (!isValid || isRunning) return;
     stopRequestedRef.current = false;
     jobsRef.current.clear();
+    setSentenceListVersion(0);
+
     setIsRunning(true);
     setActiveSeg(-1);
     setCurrentSentence(null);
     setCurrentSentenceIdx(-1);
+    activeSegRef.current  = -1;
+    currentSentIdxRef.current = -1;
+    audioLoadedForSent.current = -1;
 
     if (muteOriginal) muteVideo();
 
-    const currentTime = getCurrentTime();
-    const seg = getSegStart(currentTime, SEGMENT_STEP);
-    await startSegJob(seg);
-    startSyncLoop();
+    const startTime = getCurrentTime();
+    let curSeg = getSegStart(startTime, SEGMENT_STEP);
 
-    const runLoop = async () => {
-      while (!stopRequestedRef.current) {
-        const ct = getCurrentTime();
-        const curSeg = getSegStart(ct, SEGMENT_STEP);
-        const nextSeg = curSeg + SEGMENT_STEP;
+    // ── Phase 1: pause + process first segment (ONLY this once) ─────────
+    ytRef.current?.pauseVideo();
+    if (videoRef.current) videoRef.current.pause();
+    setIsWaitingForProcess(true);
+    setProcessingProgress('⬇️ تجهيز القسم الأول...');
 
-        if (!jobsRef.current.has(nextSeg)) {
-          await startSegJob(nextSeg);
-        }
+    await startSegJob(curSeg);
+    const firstJob = await waitForSegment(curSeg);
 
-        await syncJobs([curSeg, nextSeg]);
+    setIsWaitingForProcess(false);       // overlay disappears — never shown again
 
-        const job = jobsRef.current.get(curSeg);
-        if (!job || job.status === 'processing') {
-          if (!waitingRef.current) {
-            waitingRef.current = true;
-            setIsWaitingForProcess(true);
-          }
-          if (job?.progress) setProcessingProgress(job.progress);
-        } else {
-          if (waitingRef.current) {
-            waitingRef.current = false;
-            setIsWaitingForProcess(false);
-          }
-        }
+    if (!firstJob || stopRequestedRef.current) {
+      setIsRunning(false);
+      unmuteVideo();
+      return;
+    }
 
-        await new Promise(r => setTimeout(r, 250));
+    // ── Resume video — will NOT pause again for subsequent segments ──────
+    ytRef.current?.playVideo();
+    if (videoRef.current) videoRef.current.play().catch(() => {});
+    if (muteOriginal) muteVideo();
+
+    // ── Phase 2: play + background-fetch next segments ───────────────────
+    while (!stopRequestedRef.current) {
+      const job = jobsRef.current.get(curSeg)!;
+      const nextSeg = curSeg + SEGMENT_STEP;
+
+      // Fire-and-forget: start fetching next segment while we play current
+      if (!jobsRef.current.has(nextSeg)) {
+        startSegJob(nextSeg);
       }
 
-      stopSyncLoop();
-      setIsRunning(false);
-      setIsWaitingForProcess(false);
-      setCurrentSentence(null);
-      setCurrentSentenceIdx(-1);
-    };
+      await playSegmentSequentially(curSeg, job);
+      if (stopRequestedRef.current) break;
 
-    runLoop();
-  }, [isValid, isRunning, muteOriginal, muteVideo, getCurrentTime, startSegJob, startSyncLoop, syncJobs, stopSyncLoop]);
+      // Next segment should be ready (or nearly ready) by now
+      const nextJob = await waitForSegment(nextSeg);
+      if (!nextJob || stopRequestedRef.current) break;
+      curSeg = nextSeg;
+    }
 
-  const stopTranslation = useCallback(() => {
-    stopRequestedRef.current = true;
-    waitingRef.current = false;
-    stopSyncLoop();
+    // ── Cleanup ──────────────────────────────────────────────────────────
+    ytRef.current?.setPlaybackRate(1.0);
+    if (videoRef.current) videoRef.current.playbackRate = 1.0;
+    audioRef.current.pause();
+    audioRef.current.src = '';
+    unmuteVideo();
     setIsRunning(false);
     setIsWaitingForProcess(false);
     setCurrentSentence(null);
     setCurrentSentenceIdx(-1);
+    setActiveSeg(-1);
+  }, [isValid, isRunning, muteOriginal, muteVideo, unmuteVideo, getCurrentTime,
+      startSegJob, waitForSegment, playSegmentSequentially]);
+
+  const stopTranslation = useCallback(() => {
+    stopRequestedRef.current = true;
+    waitingRef.current = false;
+    // Immediately abort any in-progress audio wait
+    audioAbortRef.current?.();
+    audioAbortRef.current = null;
     audioRef.current.pause();
     audioRef.current.src = '';
-    unmuteVideo();
-    // Restore video rate to normal on stop
     ytRef.current?.setPlaybackRate(1.0);
     if (videoRef.current) videoRef.current.playbackRate = 1.0;
-    activeSegRef.current = -1;
-    playingSegRef.current = -1;
+    unmuteVideo();
+    setIsRunning(false);
+    setIsWaitingForProcess(false);
+    setCurrentSentence(null);
+    setCurrentSentenceIdx(-1);
+    setActiveSeg(-1);
+    activeSegRef.current  = -1;
     currentSentIdxRef.current = -1;
     audioLoadedForSent.current = -1;
-  }, [stopSyncLoop, unmuteVideo]);
+  }, [unmuteVideo]);
 
-  useEffect(() => () => stopSyncLoop(), [stopSyncLoop]);
-
-  // ── Pause / resume video during initial processing ──────────────────────
-  useEffect(() => {
-    if (isRunning && isWaitingForProcess) {
-      // Pause while processing
-      ytRef.current?.pauseVideo();
-      if (videoRef.current) videoRef.current.pause();
-    } else if (isRunning && !isWaitingForProcess) {
-      // Resume once the first segment is ready
-      ytRef.current?.playVideo();
-      if (videoRef.current) videoRef.current.play().catch(() => {});
-    }
-  }, [isWaitingForProcess, isRunning]);
+  // Cleanup on unmount
+  useEffect(() => () => {
+    stopRequestedRef.current = true;
+    audioAbortRef.current?.();
+    audioRef.current.pause();
+  }, []);
 
   const setTranslationMode = useCallback(async (mode: string) => {
     setTranslationModeState(mode);
@@ -555,6 +598,8 @@ export default function TranslatorPage() {
     }
   }, [aiMessages, showAiPanel]);
 
+  // sentenceListVersion triggers re-render when sentence data updates in jobsRef
+  void sentenceListVersion;
   const activeJob = activeSeg >= 0 ? jobsRef.current.get(activeSeg) : undefined;
 
   return (
