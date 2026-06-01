@@ -1030,14 +1030,22 @@ async def parse_cookies(body: CookieParseInput):
         os.environ["GEMINI_PSID"] = save_data["psid"]
         if save_data["psidts"]:
             os.environ["GEMINI_PSIDTS"] = save_data["psidts"]
-        # Re-init client in background so response is immediate
+        # Await init so client is ready before the response is returned
         client_ready = False
         client_error = None
         cookie_expiry_warned = False
         cookie_last_validated = None
-        asyncio.create_task(init_gemini())
+        await init_gemini()
         saved = True
-        print(f"[COOKIE] Auto-saved cookies from parse — PSID set, PSIDTS={'yes' if save_data['psidts'] else 'no'}")
+        print(
+            f"\n[COOKIE INFO]\n"
+            f"Provider      : Gemini AI\n"
+            f"Status        : {'Active' if client_ready else 'Failed'}\n"
+            f"Shared Mode   : Enabled\n"
+            f"Project Sync  : Enabled\n"
+            f"PSIDTS        : {'yes' if save_data['psidts'] else 'no'}\n"
+            f"Init Result   : {'Success' if client_ready else client_error}\n"
+        )
     except Exception as e:
         saved = False
         print(f"[COOKIE] Failed to auto-save cookies: {e}")
